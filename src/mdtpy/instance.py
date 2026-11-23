@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import time
 from typing import Any, Iterator, Generator, Optional
+from collections.abc import Callable
 from abc import ABC, abstractmethod
 from pathlib import Path
 
@@ -32,6 +33,7 @@ from .descriptor import (
 from .parameter import MDTParameterCollection, MDTParameter
 from .timeseries import TimeSeriesService
 from .operation import OperationSubmodelService
+from .fa3st import _connection_error, _response_timeout
 from .http_client import parse_response, parse_list_response, parse_none_response
 from .exceptions import InvalidResourceStateError, ResourceNotFoundError
 from .utils import json_serializer
@@ -43,25 +45,37 @@ mdt_manager: Optional[MDTInstanceManager] = None
 
 DEFAULT_TIMEOUT = 30
 
-def _get(url, **kw):
+
+def _send(send: Callable[..., requests.Response], url: str, kw: dict[str, Any]) -> requests.Response:
+    """Instance Manager 에 HTTP 요청을 보낸다. 통신 실패는 mdtpy 예외로 바꾼다.
+
+    Raises:
+        MDTInstanceConnectionError: 연결에 실패해 요청이 서버에 닿지 않은 경우. 요청을 보낸 뒤 연결이
+            끊긴 경우는 그 하위 타입인 ConnectionLostError(결과 확인 불가)다.
+        TimeoutError: 요청은 보냈으나 제한 시간 안에 응답을 받지 못한 경우 (mdtpy.TimeoutError, 결과 확인 불가).
+    """
     kw.setdefault('timeout', DEFAULT_TIMEOUT)
-    return requests.get(url, **kw)
+    try:
+        return send(url, **kw)
+    except requests.exceptions.ConnectionError as e:
+        raise _connection_error(url, e)
+    except requests.exceptions.Timeout as e:
+        raise _response_timeout(url, kw['timeout'], e)
+
+def _get(url, **kw):
+    return _send(requests.get, url, kw)
 
 def _put(url, **kw):
-    kw.setdefault('timeout', DEFAULT_TIMEOUT)
-    return requests.put(url, **kw)
+    return _send(requests.put, url, kw)
 
 def _post(url, **kw):
-    kw.setdefault('timeout', DEFAULT_TIMEOUT)
-    return requests.post(url, **kw)
+    return _send(requests.post, url, kw)
 
 def _delete(url, **kw):
-    kw.setdefault('timeout', DEFAULT_TIMEOUT)
-    return requests.delete(url, **kw)
+    return _send(requests.delete, url, kw)
 
 def _patch(url, **kw):
-    kw.setdefault('timeout', DEFAULT_TIMEOUT)
-    return requests.patch(url, **kw)
+    return _send(requests.patch, url, kw)
 
 def connect(url: str) -> MDTInstanceManager:
     """
@@ -119,7 +133,9 @@ class MDTInstanceManager:
             ResourceNotFoundError: 참조가 가리키는 MDTInstance, parameter,
                             operation, argument 등이 존재하지 않는 경우.
             MDTException: 서버가 오류 응답을 반환한 경우 (RemoteError 등 하위 타입 포함).
-            requests.exceptions.RequestException: HTTP 통신 자체에 실패한 경우.
+            MDTInstanceConnectionError: 서버에 연결하지 못한 경우. 요청을 보낸 뒤 연결이 끊긴 경우는
+                            하위 타입인 ConnectionLostError 다.
+            TimeoutError: 요청은 보냈으나 제한 시간 안에 응답을 받지 못한 경우 (mdtpy.TimeoutError).
         """
         url = f"{self.url}/references/$url?ref={quote(ref_string, safe='')}"
         resp = _get(url)
@@ -138,7 +154,9 @@ class MDTInstanceManager:
             ResourceNotFoundError: 참조가 가리키는 MDTInstance, parameter,
                             operation, argument 등이 존재하지 않는 경우.
             MDTException: 서버가 오류 응답을 반환한 경우 (RemoteError 등 하위 타입 포함).
-            requests.exceptions.RequestException: HTTP 통신 자체에 실패한 경우.
+            MDTInstanceConnectionError: 서버에 연결하지 못한 경우. 요청을 보낸 뒤 연결이 끊긴 경우는
+                            하위 타입인 ConnectionLostError 다.
+            TimeoutError: 요청은 보냈으나 제한 시간 안에 응답을 받지 못한 경우 (mdtpy.TimeoutError).
         """
         service_url = self.get_reference_service_url(ref_string)
         return BaseElementReference(ref_string, service_url=service_url)
@@ -156,7 +174,9 @@ class MDTInstanceManager:
             ResourceNotFoundError: 참조가 가리키는 MDTInstance, parameter,
                             operation, argument 등이 존재하지 않는 경우.
             MDTException: 서버가 오류 응답을 반환한 경우 (RemoteError 등 하위 타입 포함).
-            requests.exceptions.RequestException: HTTP 통신 자체에 실패한 경우.
+            MDTInstanceConnectionError: 서버에 연결하지 못한 경우. 요청을 보낸 뒤 연결이 끊긴 경우는
+                            하위 타입인 ConnectionLostError 다.
+            TimeoutError: 요청은 보냈으나 제한 시간 안에 응답을 받지 못한 경우 (mdtpy.TimeoutError).
         """
         url = f"{self.url}/references/$json?ref={quote(ref_string, safe='')}"
         resp = _get(url)
@@ -175,7 +195,9 @@ class MDTInstanceManager:
             ResourceNotFoundError: 참조가 가리키는 MDTInstance, parameter,
                             operation, argument 등이 존재하지 않는 경우.
             MDTException: 서버가 오류 응답을 반환한 경우 (RemoteError 등 하위 타입 포함).
-            requests.exceptions.RequestException: HTTP 통신 자체에 실패한 경우.
+            MDTInstanceConnectionError: 서버에 연결하지 못한 경우. 요청을 보낸 뒤 연결이 끊긴 경우는
+                            하위 타입인 ConnectionLostError 다.
+            TimeoutError: 요청은 보냈으나 제한 시간 안에 응답을 받지 못한 경우 (mdtpy.TimeoutError).
         """
         url = f"{self.url}/references/$json"
         resp = _post(url, data=json_str, headers={'Content-Type': 'application/json'})
@@ -201,7 +223,9 @@ class MDTInstanceManager:
             ResourceNotFoundError: 참조가 가리키는 MDTInstance, parameter,
                             operation, argument 등이 존재하지 않는 경우.
             MDTException: 서버가 오류 응답을 반환한 경우 (RemoteError 등 하위 타입 포함).
-            requests.exceptions.RequestException: HTTP 통신 자체에 실패한 경우.
+            MDTInstanceConnectionError: 서버에 연결하지 못한 경우. 요청을 보낸 뒤 연결이 끊긴 경우는
+                            하위 타입인 ConnectionLostError 다.
+            TimeoutError: 요청은 보냈으나 제한 시간 안에 응답을 받지 못한 경우 (mdtpy.TimeoutError).
         """
         url = f"{self.url}/submodel-element?ref={quote(ref_string, safe='')}"
         resp = _get(url)
@@ -220,7 +244,9 @@ class MDTInstanceManager:
             ResourceNotFoundError: 참조가 가리키는 MDTInstance, parameter,
                             operation, argument 등이 존재하지 않는 경우.
             MDTException: 서버가 오류 응답을 반환한 경우 (RemoteError 등 하위 타입 포함).
-            requests.exceptions.RequestException: HTTP 통신 자체에 실패한 경우.
+            MDTInstanceConnectionError: 서버에 연결하지 못한 경우. 요청을 보낸 뒤 연결이 끊긴 경우는
+                            하위 타입인 ConnectionLostError 다.
+            TimeoutError: 요청은 보냈으나 제한 시간 안에 응답을 받지 못한 경우 (mdtpy.TimeoutError).
         """
         url = f"{self.url}/submodel-element?ref={quote(ref_string, safe='')}"
         json_str = basyx_serde.to_json(element)
@@ -240,7 +266,9 @@ class MDTInstanceManager:
             ResourceNotFoundError: 참조가 가리키는 MDTInstance, parameter,
                             operation, argument 등이 존재하지 않는 경우.
             MDTException: 서버가 오류 응답을 반환한 경우 (RemoteError 등 하위 타입 포함).
-            requests.exceptions.RequestException: HTTP 통신 자체에 실패한 경우.
+            MDTInstanceConnectionError: 서버에 연결하지 못한 경우. 요청을 보낸 뒤 연결이 끊긴 경우는
+                            하위 타입인 ConnectionLostError 다.
+            TimeoutError: 요청은 보냈으나 제한 시간 안에 응답을 받지 못한 경우 (mdtpy.TimeoutError).
         """
         url = f"{self.url}/submodel-element/$value?ref={quote(ref_string, safe='')}"
         resp = _get(url)
@@ -259,7 +287,9 @@ class MDTInstanceManager:
             ResourceNotFoundError: 참조가 가리키는 MDTInstance, parameter,
                             operation, argument 등이 존재하지 않는 경우.
             MDTException: 서버가 오류 응답을 반환한 경우 (RemoteError 등 하위 타입 포함).
-            requests.exceptions.RequestException: HTTP 통신 자체에 실패한 경우.
+            MDTInstanceConnectionError: 서버에 연결하지 못한 경우. 요청을 보낸 뒤 연결이 끊긴 경우는
+                            하위 타입인 ConnectionLostError 다.
+            TimeoutError: 요청은 보냈으나 제한 시간 안에 응답을 받지 못한 경우 (mdtpy.TimeoutError).
         """
         url = f"{self.url}/submodel-element/$value?ref={quote(ref_string, safe='')}"
         value_json_str = smev.to_json_string()
@@ -280,7 +310,9 @@ class MDTInstanceManager:
             ResourceNotFoundError: 참조가 가리키는 MDTInstance, parameter,
                             operation, argument 등이 존재하지 않는 경우.
             MDTException: 서버가 오류 응답을 반환한 경우 (RemoteError 등 하위 타입 포함).
-            requests.exceptions.RequestException: HTTP 통신 자체에 실패한 경우.
+            MDTInstanceConnectionError: 서버에 연결하지 못한 경우. 요청을 보낸 뒤 연결이 끊긴 경우는
+                            하위 타입인 ConnectionLostError 다.
+            TimeoutError: 요청은 보냈으나 제한 시간 안에 응답을 받지 못한 경우 (mdtpy.TimeoutError).
         """
         url = f"{self.url}/submodel-element/$raw?ref={quote(ref_string, safe='')}"
         # raw_object 값에는 dateTime 필드가 datetime 객체로 담기므로, datetime→ISO 8601 을

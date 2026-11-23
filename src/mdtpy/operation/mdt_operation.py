@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from typing import Optional
+
 from ..submodel import SubmodelService
 from ..descriptor import MDTOperationDescriptor, MDTSubmodelDescriptor
 from ..ref import ElementReference, reference
 from ..value import ElementValue
 from ..exceptions import OutputWriteError, InvalidArgumentError
-from .aas_operation import AASOperationService, ArgumentType
+from .aas_operation import AASOperationService, AASOperationExecution, ArgumentType
 
 
 class OperationSubmodelService(SubmodelService):
@@ -71,6 +73,32 @@ class OperationSubmodelService(SubmodelService):
             OutputWriteError: 연산은 성공했으나 출력 값을 저장하지 못한 경우. 나머지 출력은 저장을
                 시도하며, 예외에 결과 전체(``outputs``)와 실패한 출력(``failures``)을 담는다.
         """
+        input_args_dict = self._to_input_arguments(kwargs)
+        result = self.op.invoke(**input_args_dict)
+        self._write_outputs(result, kwargs)
+        return result
+
+    def new_execution(self, **kwargs: ArgumentType) -> OperationSubmodelExecution:
+        """비동기 호출 한 번을 나타내는 실행 객체를 만든다. 원격 연산 호출은 하지 않는다.
+
+        인자 처리 규칙과 출력 저장 규칙은 :meth:`invoke` 와 같다. 인자 검사와 기본 참조 채우기는 여기서
+        하고, 출력 저장은 실행 객체의 :meth:`OperationSubmodelExecution.run` 이 연산이 성공한 뒤에 한다.
+        실행 중에는 :meth:`OperationSubmodelExecution.cancel` 로 취소할 수 있고, 취소되면 출력을 저장하지
+        않는다.
+
+        Args:
+            **kwargs (ArgumentType): 연산 인자 식별자(``id``)를 키로 하는 keyword 인자.
+        Returns:
+            OperationSubmodelExecution: 실행 객체.
+        Raises:
+            InvalidArgumentError: 출력 전용 인자에 ``ElementReference`` 가 아닌 값을 주었거나, 입력 인자 값을
+                연산 변수에 적용하지 못한 경우.
+        """
+        input_args_dict = self._to_input_arguments(kwargs)
+        return OperationSubmodelExecution(self, self.op.new_execution(**input_args_dict), kwargs)
+
+    def _to_input_arguments(self, kwargs: dict[str, ArgumentType]) -> dict[str, ArgumentType]:
+        """인자를 검사하고, 지정하지 않은 입력 인자를 등록정보의 기본 참조로 채운 입력 인자 목록을 만든다."""
         input_ids = { arg_desc.id for arg_desc in self.input_arg_descs }
         for arg_id, argspec in kwargs.items():
             if (arg_id in self.output_arg_desc_dict and arg_id not in input_ids
@@ -82,13 +110,14 @@ class OperationSubmodelService(SubmodelService):
         input_args_dict: dict[str, ArgumentType] = {}
         for arg_desc in self.input_arg_descs:
             input_args_dict[arg_desc.id] = kwargs.get(arg_desc.id, reference(arg_desc.reference))
+        return input_args_dict
 
-        # 연산을 호출한다.
-        result = self.op.invoke(**input_args_dict)
+    def _write_outputs(self, result: dict[str, ElementValue], kwargs: dict[str, ArgumentType]) -> None:
+        """결과 값마다 저장 위치를 정해 갱신한다.
 
-        # 결과 값마다 저장 위치를 정해 갱신한다. 여기부터는 연산이 이미 성공했으므로, 저장 실패를
-        # 연산 실패와 구분할 수 있도록 OutputWriteError 로 모아 알린다. 한 출력의 실패가 나머지 출력의
-        # 저장을 막지 않게 끝까지 시도한다.
+        연산은 이미 성공했으므로, 저장 실패를 연산 실패와 구분할 수 있도록 :class:`OutputWriteError` 로 모아
+        알린다. 한 출력의 실패가 나머지 출력의 저장을 막지 않게 끝까지 시도한다.
+        """
         failures: dict[str, Exception] = {}
         for arg_id, argv in result.items():
             try:
@@ -105,4 +134,34 @@ class OperationSubmodelService(SubmodelService):
         if failures:
             raise OutputWriteError(result, failures)
 
+
+class OperationSubmodelExecution:
+    """Operation 서브모델 연산의 비동기 호출 한 번.
+
+    :meth:`OperationSubmodelService.new_execution` 으로 만든다. 연산 호출과 취소는 안쪽
+    :class:`~mdtpy.operation.AASOperationExecution` 에 맡기고, 연산이 성공하면 출력을 저장한다.
+    """
+    def __init__(self, service: OperationSubmodelService, execution: AASOperationExecution,
+                 kwargs: dict[str, ArgumentType]) -> None:
+        self.__service = service
+        self.__execution = execution
+        self.__kwargs = dict(kwargs)
+
+    @property
+    def execution(self) -> AASOperationExecution:
+        """안쪽 AAS 연산 실행 객체."""
+        return self.__execution
+
+    def run(self, *, timeout: Optional[float] = None) -> dict[str, ElementValue]:
+        """연산을 비동기 호출하고, 성공하면 출력을 저장한 뒤 결과를 돌려준다.
+
+        예외는 :meth:`AASOperationExecution.run` 과 같고, 출력 저장 실패는
+        :class:`~mdtpy.exceptions.OutputWriteError` 로 알린다. 취소되거나 실패하면 출력을 저장하지 않는다.
+        """
+        result = self.__execution.run(timeout=timeout)
+        self.__service._write_outputs(result, self.__kwargs)
         return result
+
+    def cancel(self) -> bool:
+        """실행 중인 연산의 취소를 요청한다. :meth:`AASOperationExecution.cancel` 과 같다."""
+        return self.__execution.cancel()

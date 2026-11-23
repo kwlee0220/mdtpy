@@ -112,6 +112,8 @@ Note: user input interpolated into filter strings is not escaped by mdtpy — be
 `MDTInstance` — cheap descriptor-backed properties (no HTTP):
 `id`, `aas_id`, `aas_id_short`, `global_asset_id`, `asset_type` (`MDTAssetType`:
 Machine/Process/Line/Factory/Material), `status` (`MDTInstanceStatus`), `base_endpoint`, `is_running()`.
+`descriptor.operation_control_endpoint` is the instance's AAS operation cancel endpoint (only while RUNNING and
+when the instance opened one; `None` from older managers).
 `status`/`base_endpoint` change over time — call `reload_descriptor()` for a fresh view;
 do not cache them.
 
@@ -299,6 +301,28 @@ finished the server redirects to the result) and read `get_operation_async_resul
 These take raw `OperationVariable`s, do no input defaulting or output write-back, and have not been
 exercised against a live server.
 
+**Cancellable async (per-call execution)** — `AASOperationService.new_execution(**kwargs)` and
+`OperationSubmodelService.new_execution(**kwargs)` return an execution object (`AASOperationExecution` /
+`OperationSubmodelExecution`) without calling the server. `execution.run(timeout=None)` does
+`invoke-async` + status polling (1 s, 0.1 s sleep steps so an accepted cancel wakes it at once) and returns the
+outputs (the submodel variant also writes outputs back, same rules as `invoke()`); `execution.cancel()` may be
+called from another thread or a signal handler. Arguments are applied to a **deep copy** of the operation
+variables, so executions from the same service never share state (unlike `invoke()`, which mutates the
+service's variables). Cancel semantics mirror `RESTfulAsyncRpcClient.cancel()`: before `run()` → recorded, `run()`
+raises `CancellationError` without calling the server; before the handle arrives → recorded and sent as soon as
+it does; with a handle → `cancel_operation_execution(control_endpoint, handle)` sends
+`DELETE {control_endpoint}/operation-executions/<base64url handle>` (2xx `CANCELLED`/`RUNNING` → `True` and
+`run()` raises `CancellationError`, `409` → `False`, `404` → `ResourceNotFoundError`; an already accepted cancel →
+`True` without a request). After the remote's end is known (a terminal state from status polling) → `False` without a request; a `409` alone
+does not count (the next `cancel()` asks again);
+if `run()` ended by a status-polling/transport error before that, `cancel()` still sends the DELETE (same rule as
+`RESTfulAsyncRpcClient`). The control endpoint is looked up once from the global manager
+(`InstanceDescriptor.operation_control_endpoint`) when `run()` starts — never inside `cancel()`; if it is missing
+or the lookup fails, `cancel()` warns and returns `False` and the operation continues. Server states:
+`Completed` → outputs, `Failed` → `OperationError`, `Canceled` → `CancellationError`, `Timeout` →
+`OperationError`; `run(timeout=…)` expiring sends a cancel and raises `mdtpy.TimeoutError` (FA³ST ignores the
+server-side timeout of async calls). Tests: `tests/test_aas_operation_execution.py`.
+
 **Chained pipeline pattern** (from `sample_multi_ops.py`): pass parameters/references
 between operations; write-back keeps server state consistent between steps:
 
@@ -372,7 +396,9 @@ Prefer these over generic `RuntimeError`/`ValueError` when writing mdtpy-based s
   `LocalDagContext` (no Airflow needed) / `AirflowDagContext`, operators
   `AASOperationOperator`, `OperationSubmodelOperator`, `RestfulAsyncRpcOperator`,
   `SetElementOperator`, `RestfulRpcOperator`, `PythonScriptOperator`, and argument combinators
-  `reference(...)`, `task_output(task, key)`, `sink(ref_string)`, `literal(x)`.
+  `reference(...)`, `task_output(task, key)`, `sink(ref_string)`, `literal(x)`. In a DAG each
+  operator is wrapped in the Airflow adapter `mdtpy.airflow.task.MDTOperatorTask` (needs Airflow,
+  not re-exported), whose `on_kill()` calls `Operator.cancel()`.
   Full pipeline example: `src/samples/sample_inspector_simiulation.py`.
   Details: `src/mdtpy/airflow/CLAUDE.md`, `src/mdtpy/airflow/operator/README.md`.
 - **`mdtpy.rpc.restful`** — direct RESTful RPC to an operation server:
@@ -481,7 +507,11 @@ tests — don't model new unit tests after them.
   reference-based `*_of_reference` element/value endpoints that `BaseElementReference`
   delegates to). `fa3st.py` talks to **individual FA³ST instances** (used by `submodel.py`
   and attachment/add/remove ops on references); `VERIFY_TLS = False` (self-signed certs).
-  Both share exception classification via `http_client.to_exception`.
+  Both share exception classification via `http_client.to_exception`. Instance Manager
+  requests (`instance._get`/`_put`/…, 30 s default) map transport failures the same way as
+  fa3st and `workflow.py` (via fa3st's `_connection_error`/`_response_timeout`): not sent →
+  `MDTInstanceConnectionError`, lost after sending → `ConnectionLostError`, response timeout →
+  `mdtpy.TimeoutError`.
 - **Global manager singleton:** `mdtpy.connect()` sets `mdt_manager`/`mdt_inst_url` module
   globals in `instance.py`; `BaseElementReference` lazily resolves `service_url` /
   `prototype` / `mdt_manager` on first use, so references can be built offline.

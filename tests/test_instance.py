@@ -113,6 +113,51 @@ class TestHttpHelpers:
         _delete("http://x")
         mock_delete.assert_called_once_with("http://x", timeout=DEFAULT_TIMEOUT)
 
+    @patch("mdtpy.instance.requests.get")
+    def test_read_timeout_becomes_mdt_timeout_error(self, mock_get):
+        import requests
+        from mdtpy.exceptions import TimeoutError as MDTTimeoutError, ResultUnknownError
+
+        cause = requests.exceptions.ReadTimeout("read timed out")
+        mock_get.side_effect = cause
+        with pytest.raises(MDTTimeoutError) as excinfo:
+            _get("http://x", timeout=5)
+        assert isinstance(excinfo.value, ResultUnknownError)
+        assert excinfo.value.__cause__ is cause
+
+    @patch("mdtpy.instance.requests.put")
+    def test_connect_timeout_becomes_connection_error(self, mock_put):
+        import requests
+        from mdtpy.exceptions import MDTInstanceConnectionError, ResultUnknownError
+
+        mock_put.side_effect = requests.exceptions.ConnectTimeout("connect timed out")
+        with pytest.raises(MDTInstanceConnectionError) as excinfo:
+            _put("http://x", data="")
+        assert not isinstance(excinfo.value, ResultUnknownError)
+
+    @patch("mdtpy.instance.requests.get")
+    def test_connection_refused_becomes_connection_error(self, mock_get):
+        import requests
+        import urllib3
+        from mdtpy.exceptions import MDTInstanceConnectionError, ResultUnknownError
+
+        refused = urllib3.exceptions.NewConnectionError(None, "connection refused")
+        mock_get.side_effect = requests.exceptions.ConnectionError(
+            urllib3.exceptions.MaxRetryError(None, "http://x", refused)
+        )
+        with pytest.raises(MDTInstanceConnectionError) as excinfo:
+            _get("http://x")
+        assert not isinstance(excinfo.value, ResultUnknownError)
+
+    @patch("mdtpy.instance.requests.post")
+    def test_connection_lost_becomes_result_unknown(self, mock_post):
+        import requests
+        from mdtpy.exceptions import ConnectionLostError
+
+        mock_post.side_effect = requests.exceptions.ConnectionError("reset by peer")
+        with pytest.raises(ConnectionLostError):
+            _post("http://x", data="")
+
 
 # --------------------------------------------------------------------------- #
 # connect()

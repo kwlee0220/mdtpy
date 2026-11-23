@@ -105,19 +105,38 @@ except TimeoutError:                # (비동기) timeout 내 미완료
 
 ### 취소
 
-`cancel()` 은 다른 스레드에서 `call()` 진행 중에 호출할 수 있다:
+`cancel()` 은 다른 스레드나 시그널 핸들러에서 `call()` 진행 중에 호출할 수 있다:
 
 ```python
-ok = client.cancel()   # True: 취소 확정 / False: 이미 종료되어 취소 불가
+ok = client.cancel()   # True: 취소 요청이 기록되었거나 받아들여짐 / False: 취소할 대상이 없음
 ```
 
-취소 결과는 **HTTP 상태 코드**로 구분한다. 본문의 상태값이 아니다.
+세션이 있으면 세션 URL 로 `DELETE` 를 보내고(응답 대기 제한 `cancel_timeout`, 기본 3초),
+결과를 **HTTP 상태 코드**로 구분한다. 본문의 상태값이 아니다.
 
 | DELETE 응답 | `cancel()` |
 |---|---|
-| `200` + `CANCELLED` | `True` — 취소 확정 |
+| `2xx` + `CANCELLED` | `True` — 취소 확정 |
+| `2xx` + `RUNNING` | `True` — 취소는 받아들여졌고 원격은 멈추는 중 (예: 감속 중인 로봇) |
 | `409 Conflict` | `False` — 이미 종료되었거나 연산이 취소를 거부함 |
 | `404 Not Found` | `RestfulRemoteException` 전파 — 세션이 없거나 보존 기간이 지남 |
+
+취소가 받아들여지면 `call()` 은 다음 폴링을 기다리지 않고 바로 `RpcCancelledError` 를 던진다.
+`True` 는 원격이 요청을 받아들였다는 뜻일 뿐, 원격 연산이 실제로 멈췄음을 보장하지는 않는다.
+`409` 이면 `call()` 은 계속 폴링하여 원격의 최종 결과를 받는다.
+
+세션이 아직 없을 때의 동작:
+
+| 호출 시점 | `cancel()` | 이후 동작 |
+|---|---|---|
+| `call()` 전 | `True` (기록만 함) | `call()` 이 연산을 시작하지 않고 `RpcCancelledError` 를 던진다 |
+| 시작 요청(POST) 응답 대기 중 | `True` (기록만 함) | 세션을 받는 즉시 `DELETE` 를 보낸다. 시작이 실패하면 기록은 버려진다 |
+| 시작이 실패해 세션 없이 `call()` 이 끝난 뒤 | `False` | 요청을 보내지 않는다 |
+
+`call()` 이 끝난 뒤에는 원격 연산이 끝난 것을 확인했는지에 따라 다르다. 상태 조회로 종료 상태(`COMPLETED`/`FAILED`/`CANCELLED`)를
+받았거나 취소가 `200 CANCELLED` 였으면 `False` 이고 요청을 보내지 않는다. `409` 는 "이미 끝남"과 "취소 거부"를 모두 뜻하므로
+원격 종료로 보지 않으며, 그 뒤의 `cancel()` 은 다시 요청한다. `timeout` 초과나 폴링 중 통신 오류로 끝났으면 원격은
+계속 돌고 있을 수 있으므로, `cancel()` 은 세션에 `DELETE` 를 보낸다.
 
 `409` 와 `404` 는 다른 상황이므로 뭉뚱그리지 않는다. 전자는 "취소할 것이 없다", 후자는
 "그런 세션이 없다" 이다.
@@ -135,8 +154,10 @@ ok = client.cancel()   # True: 취소 확정 / False: 이미 종료되어 취소
   선행**되어야 한다 (전역 `mdt_manager` 사용).
 - 기본값으로 TLS 인증서를 검증하지 않는다(`verify_tls=False`, 자체 서명 인증서
   환경). 공개망에서는 `verify_tls=True` 를 지정한다.
-- `session_url` 은 `call()` 로 연산을 시작하기 전에는 `None` 이고, 이 상태에서
-  `cancel()` 을 호출하면 `RuntimeError` 가 발생한다.
+- `session_url` 은 `call()` 로 연산을 시작해 세션을 받기 전에는 `None` 이다.
+- Airflow task 로 실행할 때는 `mdtpy.airflow.task.MDTOperatorTask` 가 task 중단 시
+  `RestfulAsyncRpcOperator.cancel()` → `cancel()` 로 원격 세션을 취소한다
+  ([`mdtpy.airflow`](../airflow/README.md) 참조).
 - `inputs` dict 는 복사 없이 보관되며 실제 인코딩은 `call()` 시점에 수행된다 —
   클라이언트 생성 후 `call()` 전에 dict 를 수정하면 수정된 값이 전송된다.
 

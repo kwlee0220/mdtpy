@@ -147,13 +147,14 @@ task_output("get_heater_cycle_time", "target")
 
 `instance`의 `submodel`(idShort)을 조회하여 MDT Operation submodel로 호출한다.
 `inputs`를 해석한 값과 `outputs`의 `ElementReference`를 **하나의 kwargs로 병합**해
-`OperationSubmodelService.invoke()`에 넘긴다 — `invoke()`가 출력 인자로 전달된 참조에
-결과를 자동으로 기록하기 때문이다.
+`OperationSubmodelService.new_execution()`에 넘기고, 만든 실행 객체의 `run()`을 부른다 — 실행 객체가
+출력 인자로 전달된 참조에 결과를 자동으로 기록하기 때문이다(`invoke()`와 같은 규칙).
 
 - 조회한 submodel이 `OperationSubmodelService`가 아니면 `ValueError`.
 - 지정하지 않은 입력 인자는 연산 등록정보(descriptor)의 **기본 참조**로 채워진다.
 - `outputs`에 참조를 주지 않은 출력 인자도 등록정보에 정의된 참조에 기록된다.
 - 연산이 반환한 모든 출력이 task 출력으로 전달된다.
+- 연산은 비동기 호출(`invoke-async`)로 실행하므로 `cancel()`로 취소할 수 있다(아래 "취소").
 
 ```python
 OperationSubmodelOperator(
@@ -175,6 +176,7 @@ submodel 내부의 AAS `Operation` SubmodelElement를 **idShort 경로(`path`)**
   `OperationSubmodelOperator`와 달리 submodel 공통의 invoke 경로만 쓰기 때문이다.
 - `path`가 가리키는 요소가 `model.Operation`이 아니면 `ValueError`.
 - 반환된 결과 중 `outputs`에 선언된 것만 기록되고, **모든** 결과가 task 출력으로 전달된다.
+- 연산은 비동기 호출(`invoke-async`)로 실행하므로 `cancel()`로 취소할 수 있다(아래 "취소").
 
 ```python
 AASOperationOperator(
@@ -190,6 +192,21 @@ AASOperationOperator(
 ).run(ctx)
 ```
 
+### 취소 (`OperationSubmodelOperator`, `AASOperationOperator`)
+
+- `cancel()`은 실행 중인 연산의 취소를 MDT 인스턴스의 취소 엔드포인트
+  (`DELETE {operation_control_endpoint}/operation-executions/<실행 ID>`)로 보낸다. 다른 스레드나 시그널
+  핸들러에서 호출할 수 있고 예외를 던지지 않는다. Airflow에서는 `MDTOperatorTask.on_kill()`이 부른다.
+- 취소가 받아들여지면 `run()`은 `mdtpy.CancellationError`로 끝나고 아무것도 기록하지 않는다.
+- 입력을 해석하는 중에 취소되면 연산을 시작하지 않는다.
+- 취소 엔드포인트 주소는 `run()`이 연산을 시작하기 전에 MDT Manager의 인스턴스 정보
+  (`InstanceDescriptor.operation_control_endpoint`)에서 읽는다. 주소가 없으면(취소 엔드포인트를 열지 않은
+  인스턴스, 예전 MDT Manager) `cancel()`은 경고 로그를 남기고 `False`를 반환하며 연산은 계속된다.
+- 취소는 인스턴스가 요청을 받아들였다는 것까지만 보장한다. 연산이 실제로 멈추는지는 그 연산을 맡은
+  구현(외부 프로그램, HTTP 연산 서버, 로봇 등)에 달려 있다.
+- 실행 객체는 호출마다 따로 만든다. 같은 submodel 서비스로 연산을 겹쳐 실행해도 한 실행의 취소가 다른
+  실행에 영향을 주지 않는다.
+
 ## `RestfulAsyncRpcOperator(base_url, op_endpoint, *, inputs, outputs={})`
 
 원격 연산을 **비동기** RESTful RPC로 호출한다(`RESTfulAsyncRpcClient`). 최초 POST로 연산을
@@ -203,6 +220,11 @@ AASOperationOperator(
   모든 결과에 대해 먼저 수행되므로, 변환할 수 없는 결과가 하나라도 있으면 `ValueError`이며 아무것도
   기록되지 않는다.
 - 반환된 결과 중 `outputs`에 선언된 것만 기록되고, **모든** 결과가 task 출력으로 전달된다.
+- `cancel()`로 실행 중인 원격 연산을 취소할 수 있다(다른 스레드나 시그널 핸들러에서 호출 가능, 예외를
+  던지지 않음). 원격 세션에 `DELETE`를 보내며, 받아들여지면 `run()`은 다음 폴링을 기다리지 않고
+  `RpcCancelledError`로 끝나고 아무것도 기록되지 않는다. 입력을 해석하는 중에 취소되면 연산을 시작하지
+  않는다. Airflow에서는 `MDTOperatorTask.on_kill()`이 이 메소드를 호출한다
+  ([../README.md](../README.md#task-중단과-원격-연산-취소)).
 
 ```python
 RestfulAsyncRpcOperator(
@@ -315,7 +337,7 @@ PythonScriptOperator(
 
 | 파일 | 내용 |
 |---|---|
-| `operator.py` | `Operator` ABC, 타입 alias `DagTaskInputArgument`(= `DagTaskArgument`) / `DagTaskOutputArgument`(= `ElementReferenceArgument`) |
+| `operator.py` | `Operator` ABC(`run()`, 기본 구현이 아무것도 하지 않는 `cancel()`), 타입 alias `DagTaskInputArgument`(= `DagTaskArgument`) / `DagTaskOutputArgument`(= `ElementReferenceArgument`), 실행 객체를 만들기 전의 취소 요청을 보관하는 `ExecutionCancelSlot` |
 | `set_element.py` | `SetElementOperator` |
 | `operation_submodel.py` | `OperationSubmodelOperator` |
 | `aas_operation.py` | `AASOperationOperator` |

@@ -16,6 +16,9 @@ MDT 연산 하나를 Airflow task 하나의 본문으로 감싸고, task 사이�
 | `Operator` | `SetElementOperator`, `OperationSubmodelOperator`, `AASOperationOperator`, `RestfulAsyncRpcOperator`, `RestfulRpcOperator`, `PythonScriptOperator` | task 본문 |
 | `DagContext` | `LocalDagContext`, `AirflowDagContext` | 실행 환경 어댑터 — task 출력 저장/조회, MDT Instance Manager 접근, 참조 해석 |
 
+Airflow DAG에는 연산자를 `MDTOperatorTask`(`mdtpy.airflow.task`)로 감싸서 task로 등록한다.
+`MDTOperatorTask`는 task 실행 시 `run()`을, task 중단 시 `cancel()`을 호출하는 Airflow operator다.
+
 연산자 객체는 입력(`inputs`)·출력(`outputs`) **명세**를 받아 만들어지고, task가 실행될 때
 `run(context)`가 호출되면 `DagContext`를 통해 실제 값을 해석하여 동작한다.
 
@@ -65,25 +68,29 @@ OperationSubmodelOperator(
 
 ### Airflow DAG 안에서 실행
 
-task 본문에서 연산자를 만들고 `run()`을 호출한다. `context`를 생략하면 `AirflowDagContext()`가
-생성되며, 이때 MDT Instance Manager URL은 Airflow `Variable`의 `mdt_manager_url`에서 읽는다.
+연산자를 `MDTOperatorTask`로 감싸 task로 등록한다. task가 실행되면 `MDTOperatorTask`가 연산자의
+`run()`을 호출한다. 이때 `context`를 넘기지 않으므로 `AirflowDagContext()`가 생성되며, MDT Instance
+Manager URL은 Airflow `Variable`의 `mdt_manager_url`에서 읽는다. `task_id`, `trigger_rule` 등
+`operator` 외의 키워드 인자는 Airflow `BaseOperator`에 그대로 전달된다.
 
 ```python
-from airflow.sdk import dag, task
+from airflow.sdk import dag
 from mdtpy.airflow import reference, task_output, literal, sink
 from mdtpy.airflow.operator import SetElementOperator, OperationSubmodelOperator
+from mdtpy.airflow.task import MDTOperatorTask
 
 @dag(dag_id="innercase", tags=["mdt"])
 def _dag():
-    @task(task_id="get_heater_cycle_time")
-    def _t1() -> None:
-        SetElementOperator(
+    t_heater = MDTOperatorTask(
+        task_id="get_heater_cycle_time",
+        operator=SetElementOperator(
             inputs = { 'source': reference("param:heater:CycleTime") },
-        ).run()
+        ),
+    )
 
-    @task(task_id="innercase_optimization")
-    def _t2() -> None:
-        OperationSubmodelOperator(
+    t_opt = MDTOperatorTask(
+        task_id="innercase_optimization",
+        operator=OperationSubmodelOperator(
             instance = "innercase",
             submodel = "ProcessOptimization",
             inputs = {
@@ -91,14 +98,42 @@ def _dag():
                 'Efficiency': literal(0.85),
             },
             outputs = { 'TotalThroughput': sink("param:innercase:CycleTime") },
-        ).run()
+        ),
+    )
 
-    _t1() >> _t2()
+    t_heater >> t_opt
 
 _dag()
 ```
 
-`mdt-workflow`가 생성하는 DAG도 같은 형태다 (task 함수 이름 대신 `task_id`로 task를 식별한다).
+`mdt-workflow`가 생성하는 DAG도 같은 형태다.
+
+`mdtpy.airflow.task`는 모듈 최상위에서 `airflow.sdk`를 import하므로 Airflow가 설치된 환경에서만
+import할 수 있고, `mdtpy.airflow` 패키지가 다시 내보내지 않는다. 반드시
+`from mdtpy.airflow.task import MDTOperatorTask`로 import한다.
+
+### task 중단과 원격 연산 취소
+
+다음 경우 Airflow는 task 프로세스에 SIGTERM을 보내고 `MDTOperatorTask.on_kill()`을 호출하며,
+`on_kill()`은 연산자의 `cancel()`을 호출한다.
+
+- UI나 REST API로 실행 중인 task 또는 DAG run을 실패(Mark Failed)로 바꾼 경우. DAG run을 실패로
+  바꾸면 아직 시작하지 않은 task는 `skipped`가 되어 실행되지 않는다. mdt-workflow의 워크플로우
+  중지도 이 방법을 쓴다.
+- `execution_timeout`을 넘긴 경우.
+
+| 연산자 | `cancel()` |
+|---|---|
+| `RestfulAsyncRpcOperator` | 원격 세션에 취소 요청(`DELETE`)을 보낸다. `run()`은 `RpcCancelledError`로 끝나고 결과는 기록되지 않는다 |
+| `AASOperationOperator`, `OperationSubmodelOperator` | MDT 인스턴스의 취소 엔드포인트에 실행 취소 요청(`DELETE`)을 보낸다. `run()`은 `mdtpy.CancellationError`로 끝나고 결과는 기록되지 않는다. 인스턴스가 취소 엔드포인트를 열지 않았으면(`operation_control_endpoint`가 없으면) 취소하지 못하고 경고 로그만 남는다 |
+| 그 외 | 아무것도 하지 않는다. task 프로세스만 종료되고 원격 작업은 계속될 수 있다 |
+
+- 하트비트 주기(수 초)만큼 늦게 SIGTERM이 오며, 그로부터 5초 뒤 Airflow가 SIGKILL로 프로세스를
+  정리한다. 취소 요청은 그 안에 보내도록 응답 대기 시간을 3초로 제한한다.
+- 취소는 원격이 요청을 받아들였다는 것까지만 보장한다. 원격 연산이 실제로 멈췄는지는 원격 서버의
+  동작에 달려 있다.
+- 중단할 때는 Mark Failed를 쓴다. Mark Success로 바꿔도 같은 방식으로 취소되지만 출력이 기록되지
+  않은 채 후속 task가 실행될 수 있다.
 
 ## DagTaskArgument — 입력 값을 어디서 가져올지 기술
 
@@ -143,7 +178,8 @@ threshold = literal(3.14)
 ## Operator — task 본문
 
 모든 연산자는 `run(context=None)`으로 실행되며, `context`가 `None`이면 `AirflowDagContext()`를
-생성한다. 연산자 고유의 인자는 생성자 인자로 직접 받고, `inputs`/`outputs`는 항상 키워드 dict로 받는다.
+생성한다. `cancel()`은 실행 중인 `run()`의 취소를 요청하며, 기본 구현은 아무것도 하지 않고 `False`를
+반환한다(취소를 지원하는 연산자는 `RestfulAsyncRpcOperator`, `AASOperationOperator`, `OperationSubmodelOperator`다). 연산자 고유의 인자는 생성자 인자로 직접 받고, `inputs`/`outputs`는 항상 키워드 dict로 받는다.
 
 | 연산자 | 생성자 | 무엇을 실행하는가 |
 |---|---|---|
@@ -220,8 +256,9 @@ threshold = literal(3.14)
 | `dag_task_argument.py` | `DagTaskArgument`와 세 구현, 팩토리 `task_output` / `reference` / `literal` / `sink` |
 | `dag_context.py` | `DagContext`, `LocalDagContext`, `AirflowDagContext` |
 | `operator/` | `Operator` ABC와 여섯 연산자 구현 ([operator/README.md](operator/README.md)) |
+| `task.py` | Airflow 어댑터 `MDTOperatorTask` (Airflow 필요, `__init__`에서 re-export하지 않음) |
 | `types.py` | 타입 alias `ArgumentValue`(= `ElementValue \| ElementReference \| SubmodelElement`), `TaskOutput`(= `ElementValue`) |
-| `__init__.py` | 위 모듈들을 모두 re-export |
+| `__init__.py` | `task.py`를 뺀 위 모듈들을 모두 re-export |
 
 ## 관련 문서
 

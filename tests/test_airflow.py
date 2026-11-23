@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 import pytest
 from basyx.aas import model
 
-from mdtpy.aas_misc import OperationVariable
+from mdtpy.aas_misc import OperationHandle, OperationVariable
 from mdtpy.airflow import (
     AASOperationOperator,
     OperationSubmodelOperator,
@@ -314,7 +314,7 @@ class TestOperationSubmodelOperator:
 
     def test_invoke_merges_inputs_and_outputs_and_stores_result(self):
         submodel = MagicMock(spec=OperationSubmodelService)
-        submodel.invoke.return_value = {"B": mdt_value(2)}
+        submodel.new_execution.return_value.run.return_value = {"B": mdt_value(2)}
         out_ref = MagicMock(spec=ElementReference)
         context = MagicMock()
         context.get_submodel.return_value = submodel
@@ -326,12 +326,19 @@ class TestOperationSubmodelOperator:
         ).run(context)
 
         context.get_submodel.assert_called_once_with("inst1", "Simulation")
-        # 입력은 값으로, 출력 대상은 ElementReference로 병합되어 invoke에 전달된다.
-        submodel.invoke.assert_called_once_with(A=mdt_value(1), B=out_ref)
+        # 입력은 값으로, 출력 대상은 ElementReference로 병합되어 실행 객체 생성에 전달된다.
+        submodel.new_execution.assert_called_once_with(A=mdt_value(1), B=out_ref)
+        submodel.new_execution.return_value.run.assert_called_once_with()
         context.set_task_outputs.assert_called_once_with({"B": mdt_value(2)})
 
 
 class TestAASOperationOperator:
+    @pytest.fixture(autouse=True)
+    def _fast_async(self, monkeypatch):
+        # 비동기 호출의 폴링을 빠르게 하고, 취소 엔드포인트 조회(MDT Manager 호출)를 하지 않는다.
+        monkeypatch.setattr("mdtpy.operation.aas_operation.DEFAULT_POLL_INTERVAL", 0.01)
+        monkeypatch.setattr("mdtpy.operation.aas_operation._lookup_control_endpoint", lambda instance_id: None)
+
     @staticmethod
     def _data_submodel(operation):
         """`Operations.Op` 위치에 주어진 요소를 갖는 일반(Data) submodel 서비스."""
@@ -346,9 +353,10 @@ class TestAASOperationOperator:
                                     input_variable=[model.Property("X", model.datatypes.Int)],
                                     output_variable=[model.Property("Y", model.datatypes.Int)])
         submodel = self._data_submodel(operation)
-        result = MagicMock(success=True, inoutput_op_variables=None,
+        result = MagicMock(success=True, execution_state="Completed", inoutput_op_variables=None,
                            output_op_variables=[OperationVariable(value=model.Property("Y", model.datatypes.Int, 7))])
-        submodel.invoke_operation_sync.return_value = result
+        submodel.invoke_operation_async.return_value = OperationHandle("h1")
+        submodel.get_operation_async_status.return_value = result
         out_ref = MagicMock(spec=ElementReference)
         context = MagicMock()
         context.get_submodel.return_value = submodel
@@ -357,7 +365,7 @@ class TestAASOperationOperator:
                              inputs={"X": literal(3)}, outputs={"Y": out_ref}).run(context)
 
         context.get_submodel.assert_called_once_with("panda01", "Data")
-        path, in_vars, _ = submodel.invoke_operation_sync.call_args.args[:3]
+        path, in_vars, _ = submodel.invoke_operation_async.call_args.args[:3]
         assert path == "Operations.Op"
         assert [(v.value.id_short, v.value.value) for v in in_vars] == [("X", 3)]
         out_ref.update_value.assert_called_once_with(mdt_value(7))
@@ -498,4 +506,120 @@ class TestRestfulAsyncRpcOperator:
 
         first_ref.update_value.assert_not_called()
         second_ref.update_value.assert_not_called()
+        context.set_task_outputs.assert_not_called()
+
+    def test_cancel_during_run_delegates_to_client(self):
+        context = MagicMock()
+        with self._patch_client() as m_client:
+            op = RestfulAsyncRpcOperator("http://op-server", "/ops/sim", inputs={})
+            m_client.return_value.cancel.return_value = True
+            m_client.return_value.call.side_effect = lambda: (op.cancel(), {})[1]
+            op.run(context)
+
+        m_client.return_value.cancel.assert_called_once_with()
+
+    def test_cancel_before_client_cancels_right_after_creation(self):
+        # 입력을 해석하는 중에 취소되면, 클라이언트를 만든 직후 call() 전에 취소한다.
+        context = MagicMock()
+        op = RestfulAsyncRpcOperator("http://op-server", "/ops/sim", inputs={})
+        assert op.cancel() is True
+        with self._patch_client() as m_client:
+            order = []
+            m_client.return_value.cancel.side_effect = lambda: order.append("cancel")
+            m_client.return_value.call.side_effect = lambda: order.append("call") or {}
+            op.run(context)
+
+        assert order == ["cancel", "call"]
+
+    def test_cancel_failure_is_swallowed(self):
+        context = MagicMock()
+        with self._patch_client() as m_client:
+            op = RestfulAsyncRpcOperator("http://op-server", "/ops/sim", inputs={})
+            m_client.return_value.cancel.side_effect = RuntimeError("boom")
+            results = {}
+            m_client.return_value.call.side_effect = lambda: (results.setdefault("r", op.cancel()), {})[1]
+            op.run(context)
+
+        assert results["r"] is False
+
+
+class TestOperatorCancelDefault:
+    def test_operator_without_cancel_support_returns_false(self):
+        op = SetElementOperator(inputs={"source": literal(1)})
+        assert op.cancel() is False
+
+
+class _FakeBaseOperator:
+    """Airflow 미설치 환경에서 `airflow.sdk.BaseOperator`를 대신한다."""
+
+    def __init__(self, **kwargs):
+        self.base_kwargs = kwargs
+
+
+@pytest.fixture
+def task_module():
+    """가짜 `airflow.sdk`로 `mdtpy.airflow.task`를 import한다."""
+    import importlib
+    fake_sdk = MagicMock(BaseOperator=_FakeBaseOperator)
+    with patch.dict(sys.modules, {"airflow": MagicMock(sdk=fake_sdk), "airflow.sdk": fake_sdk}):
+        sys.modules.pop("mdtpy.airflow.task", None)
+        try:
+            yield importlib.import_module("mdtpy.airflow.task")
+        finally:
+            sys.modules.pop("mdtpy.airflow.task", None)
+
+
+class TestMDTOperatorTask:
+    def test_passes_other_kwargs_to_base_operator(self, task_module):
+        op = MagicMock()
+        task = task_module.MDTOperatorTask(task_id="t1", trigger_rule="all_done", operator=op)
+
+        assert task.mdt_operator is op
+        assert task.base_kwargs == {"task_id": "t1", "trigger_rule": "all_done"}
+
+    def test_execute_runs_operator(self, task_module):
+        op = MagicMock()
+        task_module.MDTOperatorTask(task_id="t1", operator=op).execute({"ti": MagicMock()})
+        op.run.assert_called_once_with()
+
+    def test_on_kill_cancels_operator(self, task_module):
+        op = MagicMock()
+        task_module.MDTOperatorTask(task_id="t1", operator=op).on_kill()
+        op.cancel.assert_called_once_with()
+
+    def test_sigterm_cancels_remote_session(self, task_module):
+        # Airflow 3 의 task runner 처럼, SIGTERM 핸들러가 on_kill() 만 호출하고 돌아오는 경우를 재현한다.
+        import os
+        import signal
+        import threading
+        import time
+        from test_restful_async_rpc_client import SESSION, FakeRpcServer
+        from mdtpy.rpc.restful import RpcCancelledError
+
+        server = FakeRpcServer()
+        out_ref = MagicMock(spec=ElementReference)
+        context = MagicMock()
+        op = RestfulAsyncRpcOperator(server.base_url, "/ops/sim", inputs={}, outputs={"B": out_ref})
+        task = task_module.MDTOperatorTask(task_id="t1", operator=op)
+        previous = signal.signal(signal.SIGTERM, lambda signum, frame: task.on_kill())
+
+        def kill_after_session() -> None:
+            while ("POST", "/ops/sim") not in server.requests:
+                time.sleep(0.01)
+            time.sleep(0.2)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        try:
+            threading.Thread(target=kill_after_session, daemon=True).start()
+            started = time.monotonic()
+            with pytest.raises(RpcCancelledError):
+                op.run(context)
+            # 기본 폴링 주기(3초)를 기다리지 않고 끝난다.
+            assert time.monotonic() - started < 2
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+            server.close()
+
+        assert ("DELETE", SESSION) in server.requests
+        out_ref.update_value.assert_not_called()
         context.set_task_outputs.assert_not_called()

@@ -49,6 +49,8 @@ class InstanceDescriptor(JSONWizard):
         status (MDTInstanceStatus): MDTInstance의 현재 상태.
         aas_id (str): 연결된 AAS의 ID(URI).
         base_endpoint (Optional[str]): MDTInstance의 베이스 엔드포인트.
+        operation_control_endpoint (Optional[str]): AAS 연산 취소 엔드포인트 주소. MDTInstance가 RUNNING이고
+            취소 엔드포인트를 열었을 때만 값이 있다. 예전 MDT Manager의 응답에는 없다.
         aas_id_short (Optional[str]): 연결된 AAS의 idShort.
         global_asset_id (Optional[str]): 전역 자산 식별자.
         asset_type (Optional[MDTAssetType]): 자산 종류.
@@ -58,6 +60,7 @@ class InstanceDescriptor(JSONWizard):
     status: MDTInstanceStatus
     aas_id: str
     base_endpoint: Optional[str] = field(default=None, hash=False, compare=False)
+    operation_control_endpoint: Optional[str] = field(default=None, hash=False, compare=False)
     aas_id_short: Optional[str] = field(default=None, hash=False, compare=False)
     global_asset_id: Optional[str] = field(default=None, hash=False, compare=False)
     asset_type: Optional[MDTAssetType] = field(default=None, hash=False, compare=False)

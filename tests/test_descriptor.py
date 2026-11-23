@@ -125,6 +125,14 @@ class TestInstanceDescriptor:
         assert desc.asset_type == MDTAssetType.Machine
         assert desc.asset_kind == AssetKind.INSTANCE
 
+    def test_operation_control_endpoint_from_manager_json(self):
+        # MDT Manager는 camelCase로 보낸다. 예전 매니저의 응답에는 필드가 없다.
+        desc = InstanceDescriptor.from_dict({"id": "i1", "status": "RUNNING", "aasId": "aas",
+                                             "operationControlEndpoint": "https://h:19081"})
+        assert desc.operation_control_endpoint == "https://h:19081"
+        old = InstanceDescriptor.from_dict({"id": "i1", "status": "RUNNING", "aasId": "aas"})
+        assert old.operation_control_endpoint is None
+
     def test_is_frozen(self):
         desc = InstanceDescriptor(id="i1", status=MDTInstanceStatus.STOPPED, aas_id="aas")
         with pytest.raises(FrozenInstanceError):
